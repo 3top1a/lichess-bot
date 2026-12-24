@@ -372,7 +372,10 @@ def lichess_bot_main(li: lichess.Lichess,
         logger.info("When quitting, lichess-bot will first wait for all running games to finish.")
         logger.info("Press Ctrl-C twice to quit immediately.")
 
-    with multiprocessing.pool.Pool(max_games + 1) as pool:
+    max_pool_size = max_games + 1
+    if max_games == 1:
+        max_pool_size = 1
+    with multiprocessing.pool.Pool(max_pool_size) as pool:
         while not (stop.terminated or (one_game and one_game_completed) or stop.restart):
             event = next_event(control_queue)
             if not event:
