@@ -1,0 +1,29 @@
+[project]
+name = "lichess-bot"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "3top1a", email = "filip@rusz.space" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "backoff~=2.2",
+    "chess~=2.0",
+    "mypy~=2.5.0",
+    "pytest~=9.2",
+    "pytest-timeout~=2.4",
+    "pyyaml~=6.0",
+    "requests~=2.34",
+    "rich~=15.0",
+    "ruff~=0.17.1",
+    "types-pyyaml~=6.0",
+    "types-requests~=2.33",
+]
+
+[project.scripts]
+lichess-bot = "lichess_bot:main"
+
+[build-system]
+requires = ["uv_build>=0.13.10,<0.14.0"]
+build-backend = "uv_build"
