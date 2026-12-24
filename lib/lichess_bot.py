@@ -40,7 +40,7 @@ from http.client import RemoteDisconnected
 from queue import Empty
 from multiprocessing.pool import Pool
 from collections import Counter
-from typing import TypedDict, cast, TypeAlias, NotRequired
+from typing import Any, TypedDict, cast, TypeAlias, NotRequired
 from types import FrameType
 MULTIPROCESSING_LIST_TYPE: TypeAlias = MutableSequence[model.Challenge]
 POOL_TYPE: TypeAlias = Pool
@@ -58,6 +58,36 @@ class PlayGameArgsType(TypedDict):
     logging_queue: LOGGING_QUEUE_TYPE
     pgn_queue: PGN_QUEUE_TYPE
     game_id: NotRequired[str]
+
+class WorkerQueuesType(TypedDict):
+    """Queues passed to game workers by the process pool initializer."""
+
+    control_queue: CONTROL_QUEUE_TYPE
+    correspondence_queue: CORRESPONDENCE_QUEUE_TYPE
+    logging_queue: LOGGING_QUEUE_TYPE
+    pgn_queue: PGN_QUEUE_TYPE
+
+
+_worker_queues: WorkerQueuesType | None = None
+
+
+def set_worker_queues(control_queue: CONTROL_QUEUE_TYPE,
+                      correspondence_queue: CORRESPONDENCE_QUEUE_TYPE,
+                      logging_queue: LOGGING_QUEUE_TYPE,
+                      pgn_queue: PGN_QUEUE_TYPE) -> None:
+    """Store the shared queues in a process pool worker."""
+    global _worker_queues
+    _worker_queues = WorkerQueuesType(control_queue=control_queue,
+                                      correspondence_queue=correspondence_queue,
+                                      logging_queue=logging_queue,
+                                      pgn_queue=pgn_queue)
+
+
+def worker_queues() -> WorkerQueuesType:
+    """Get the shared queues from the process pool worker."""
+    if _worker_queues is None:
+        raise RuntimeError("Game worker was not initialized by the process pool.")
+    return _worker_queues
 
 
 class VersioningType(TypedDict):
@@ -146,19 +176,14 @@ def do_correspondence_ping(control_queue: CONTROL_QUEUE_TYPE, period: datetime.t
 def write_pgn_records(pgn_queue: PGN_QUEUE_TYPE, config: Configuration, username: str) -> None:
     """Write PGN records to files as games finish."""
     while True:
-        mark_task_done = False
         try:
             event = pgn_queue.get()
-            mark_task_done = True
             if event:
                 save_pgn_record(event, config, username)
         except InterruptedError:
             pass
         except Exception:
             logger.exception("Could not write PGN to file")
-
-        if mark_task_done:
-            pgn_queue.task_done()
 
 
 def logging_configurer(level: int, filename: str | None, disable_auto_logs: bool) -> None:
@@ -230,7 +255,6 @@ def logging_listener_proc(queue: LOGGING_QUEUE_TYPE, level: int, log_filename: s
             continue
 
         logger.handle(task)
-        queue.task_done()
 
 
 def thread_logging_configurer(queue: LOGGING_QUEUE_TYPE) -> None:
@@ -256,18 +280,17 @@ def start(li: lichess.Lichess, user_profile: UserProfileType, config: Configurat
     :param one_game: Whether the bot should play only one game. Only used in `test_bot/test_bot.py` to test lichess-bot.
     """
     logger.info(f"You're now connected to {config.url} and awaiting challenges.")
-    manager = multiprocessing.Manager()
-    challenge_queue: MULTIPROCESSING_LIST_TYPE = manager.list()
-    control_queue: CONTROL_QUEUE_TYPE = manager.Queue()
+    challenge_queue: MULTIPROCESSING_LIST_TYPE = []
+    control_queue = cast(CONTROL_QUEUE_TYPE, multiprocessing.Queue())
     control_stream = multiprocessing.Process(target=watch_control_stream, args=(control_queue, li))
     control_stream.start()
     correspondence_pinger = multiprocessing.Process(target=do_correspondence_ping,
                                                     args=(control_queue,
                                                           seconds(config.correspondence.checkin_period)))
     correspondence_pinger.start()
-    correspondence_queue: CORRESPONDENCE_QUEUE_TYPE = manager.Queue()
+    correspondence_queue = cast(CORRESPONDENCE_QUEUE_TYPE, multiprocessing.Queue())
 
-    logging_queue = manager.Queue()
+    logging_queue = cast(LOGGING_QUEUE_TYPE, multiprocessing.Queue())
     logging_listener = multiprocessing.Process(target=logging_listener_proc,
                                                args=(logging_queue,
                                                      logging_level,
@@ -275,7 +298,7 @@ def start(li: lichess.Lichess, user_profile: UserProfileType, config: Configurat
                                                      disable_auto_logging))
     logging_listener.start()
 
-    pgn_queue = manager.Queue()
+    pgn_queue = cast(PGN_QUEUE_TYPE, multiprocessing.Queue())
     pgn_listener = multiprocessing.Process(target=write_pgn_records,
                                            args=(pgn_queue,
                                                  config,
@@ -375,7 +398,9 @@ def lichess_bot_main(li: lichess.Lichess,
     max_pool_size = max_games + 1
     if max_games == 1:
         max_pool_size = 1
-    with multiprocessing.pool.Pool(max_pool_size) as pool:
+    with multiprocessing.pool.Pool(max_pool_size,
+                                   initializer=set_worker_queues,
+                                   initargs=(control_queue, correspondence_queue, logging_queue, pgn_queue)) as pool:
         while not (stop.terminated or (one_game and one_game_completed) or stop.restart):
             event = next_event(control_queue)
             if not event:
@@ -383,7 +408,6 @@ def lichess_bot_main(li: lichess.Lichess,
 
             if event["type"] == "terminated":
                 stop.restart = True
-                control_queue.task_done()
                 break
 
             if event["type"] == "local_game_done":
@@ -427,7 +451,6 @@ def lichess_bot_main(li: lichess.Lichess,
             matchmaker.challenge(active_games, challenge_queue, max_bot_games)
             check_online_status(li, user_profile, last_check_online_time)
 
-            control_queue.task_done()
 
         close_pool(pool, active_games, config)
 
@@ -461,7 +484,6 @@ def next_event(control_queue: CONTROL_QUEUE_TYPE) -> EventType:
     if "type" not in event:
         logger.warning("Unable to handle response from lichess.org:")
         logger.warning(event)
-        control_queue.task_done()
         return {}
 
     if event.get("type") != "ping":
@@ -494,7 +516,6 @@ def check_in_on_correspondence_games(pool: POOL_TYPE,
     while len(active_games) < max_games and correspondence_games_to_start > 0:
         game_id, opponent_name = correspondence_queue.get_nowait()
         correspondence_games_to_start -= 1
-        correspondence_queue.task_done()
         start_game_thread(active_games, game_id, opponent_name, play_game_args, pool)
 
 
@@ -578,7 +599,14 @@ def start_game_thread(active_games: ActiveGames, game_id: str, opponent_name: st
         return
     active_games.add_active_game(game_id, opponent_name)
     log_proc_count("Used", active_games)
-    play_game_args["game_id"] = game_id
+
+    worker_args: dict[str, Any] = {
+        key: value for key, value in play_game_args.items()
+        if key not in ("control_queue", "correspondence_queue", "logging_queue", "pgn_queue")
+    }
+    worker_args["game_id"] = game_id
+    if "challenge_queue" in worker_args:
+        worker_args["challenge_queue"] = list(worker_args["challenge_queue"])
 
     def game_error_handler(error: BaseException) -> None:
         logger.error("Game ended due to error:", exc_info=error)
@@ -591,7 +619,7 @@ def start_game_thread(active_games: ActiveGames, game_id: str, opponent_name: st
                                        "complete": not game_is_active(li, game_id)}})
 
     pool.apply_async(play_game,
-                     kwds=play_game_args,
+                     kwds=worker_args,
                      error_callback=game_error_handler)
 
 
@@ -671,27 +699,20 @@ def handle_challenge(event: EventType, li: lichess.Lichess, challenge_queue: MUL
                       on_backoff=lichess.backoff_handler)
 def play_game(li: lichess.Lichess,
               game_id: str,
-              control_queue: CONTROL_QUEUE_TYPE,
               user_profile: UserProfileType,
               config: Configuration,
-              challenge_queue: MULTIPROCESSING_LIST_TYPE,
-              correspondence_queue: CORRESPONDENCE_QUEUE_TYPE,
-              logging_queue: LOGGING_QUEUE_TYPE,
-              pgn_queue: PGN_QUEUE_TYPE) -> None:
+              challenge_queue: MULTIPROCESSING_LIST_TYPE) -> None:
     """
     Play a game.
 
     :param li: Provides communication with lichess.org.
     :param game_id: The id of the game.
-    :param control_queue: The control queue that contains events (adds `local_game_done` to the queue).
     :param user_profile: Information on our bot.
     :param config: The config that the bot will use.
     :param challenge_queue: The queue containing the challenges.
-    :param correspondence_queue: The queue containing the correspondence games.
-    :param logging_queue: The logging queue. Used by `logging_listener_proc`.
-    :param pgn_queue: The queue containing the PGN games.
     """
-    thread_logging_configurer(logging_queue)
+    queues = worker_queues()
+    thread_logging_configurer(queues["logging_queue"])
     logger = logging.getLogger(__name__)
 
     with contextlib.ExitStack() as game_streams:
@@ -800,7 +821,8 @@ def play_game(li: lichess.Lichess,
                         stay_in_game = not isinstance(e, StopIteration) and move_attempted
 
             pgn_record = try_get_pgn_game_record(li, config, game, board, engine)
-        final_queue_entries(control_queue, correspondence_queue, game, is_correspondence, pgn_record, pgn_queue)
+        final_queue_entries(queues["control_queue"], queues["correspondence_queue"], game, is_correspondence,
+                            pgn_record, queues["pgn_queue"])
         delete_takeback_record(game)
 
 
